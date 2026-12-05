@@ -196,13 +196,13 @@ GEMINI_ENDPOINTS = [   # کلیدهای AIza... روی اولی و کلیدها�
 ]
 _key_ep = {}   # شماره‌ی کلید -> آدرسی که برایش جواب داده
 
-def gemini_text(prompt):
+def gemini_text(prompt, max_tokens=1200):
     global _key_idx
     if not GEMINI_KEYS:
         return None
     n = len(GEMINI_KEYS)
     body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 1.0, "maxOutputTokens": 1200}}
+            "generationConfig": {"temperature": 1.0, "maxOutputTokens": max_tokens}}
     for i in range(n):
         idx = (_key_idx + i) % n
         key = GEMINI_KEYS[idx]
@@ -1230,6 +1230,7 @@ HOME = [B("🏠 منوی اصلی", "m")]
 def screen_menu(plat, chat, mid, note=""):
     warn = f"\n\n⚠️ دیتابیس به‌روز نیست ({esc(SCHEMA_ERR)}). بخش «نسخه ۳» فایل schema.sql را در Supabase اجرا کنید." if not SCHEMA_OK else ""
     rows = [[B("➕ افزودن محصول", "add"), B("🛍 محصولات", "pl:a:0")],
+            [B("✍️ ساخت پست دستی", "cp")],
             [B("🗂 صف انتشار", "ql:p:0"), B("🗓 تقویم انتشار", "cal:0")],
             [B("📤 ارسال فوری", "pn"), B("📊 وضعیت چرخه", "st")],
             [B("📈 آمار و گزارش", "stat:7"), B("📜 تاریخچه", "hist:a:0")],
@@ -1732,6 +1733,9 @@ def route_button(plat, uid, chat, mid, data):
     c = a[0]
     if c not in ("x",):
         _state.pop(uid, None)
+    if c == "cp":                                   # بخش ایزوله‌ی «ساخت پست دستی»
+        return cp_route(plat, uid, chat, mid, a)
+    cp_leave(uid)
     if c == "m":
         screen_menu(plat, chat, mid)
     elif c == "st":
@@ -1925,6 +1929,8 @@ def handle_update(plat, u):
         if st and time.time() - st["ts"] > 900:
             _state.pop(uid, None)
             st = None
+        if cmd and cmd != "/newpost":
+            cp_leave(uid)
         if cmd == "/cancel":
             _state.pop(uid, None)
             screen_menu(plat, chat, None, "انصراف داده شد.")
@@ -1944,6 +1950,10 @@ def handle_update(plat, u):
                 route_button(plat, uid, chat, None, ("qx:" if cmd == "/cancelqueue" else "qr:") + parts[1])
         elif cmd in ("/off", "/on"):
             set_active(plat, chat, text, cmd == "/on")
+        elif cmd == "/newpost":
+            cp_route(plat, uid, chat, None, ["cp", "new"])
+        elif cp_wants(uid) and (text or m.get("photo") or m.get("document")):
+            cp_on_message(plat, uid, chat, m, text)
         elif st and (text or m.get("photo")):
             try:
                 handle_input(plat, uid, chat, m, text, st)
@@ -1956,6 +1966,461 @@ def handle_update(plat, u):
     except Exception as e:
         log.exception("message: %s", e)
         show(plat, chat, None, f"❌ خطا: {esc(e)}", [HOME])
+
+# =====================================================================
+#        بخش ایزوله: ✍️ ساخت پست دستی (پیشوند همه‌ی نام‌ها: cp)
+#  عکس(ها) + متن از ادمین ← بازنویسی AI ← پیش‌نمایش ← تایید ← انتشار در هر سه پلتفرم
+#  هیچ ارتباطی با صف، زمان‌بندی، چرخه‌ی روزانه و دیتابیس ندارد (فقط در حافظه + گزارش عملیات).
+# =====================================================================
+_cp = {}                       # uid -> پیش‌نویس پست دستی (فقط در حافظه)
+CP_TTL = 1800                  # ۳۰ دقیقه بی‌فعالیتی ⇒ پیش‌نویس پاک می‌شود
+CP_MAX_PHOTOS = 10
+CP_CAPTION_LIMIT = 1000        # بیشتر از این: عکس‌ها بدون کپشن + متن کامل در پیام جدا
+CP_MAX_TEXT = 3500
+CP_PLAT_FA = {"bale": "بله", "telegram": "تلگرام", "rubika": "روبیکا"}
+CP_INPUT_STAGES = ("collect", "media", "edit_text")
+
+# ---- مگا‌پرامپت ثابت (هاردکد): در هر بازنویسی دقیقاً همین متن به Gemini داده می‌شود ----
+CP_MEGA_PROMPT = '''تو «سردبیر و کپی‌رایتر ارشد» کانال فروشگاه «شهر سفال» هستی؛ فروشگاهی برای سفال، سرامیک، گلدان، ظروف دست‌ساز و دکوری. مدیر فروشگاه یک متن خام و ساده برای پست کانال نوشته است. کار تو این است که همین متن را به یک پست حرفه‌ای، گرم، جذاب و آماده‌ی انتشار در کانال‌های بله، تلگرام و روبیکا بازنویسی کنی.
+
+الف) قوانین طلایی (نقض هیچ‌کدام مجاز نیست)
+۱. وفاداری کامل به اطلاعات: تمام اطلاعات متن اصلی (نام محصول، قیمت، تخفیف، ابعاد، جنس، رنگ، تعداد، تاریخ، ساعت، شرایط ارسال، شماره تلفن، آیدی، لینک) باید دقیقاً و بدون تغییر در متن نهایی بیاید. هیچ عددی را تغییر نده، گرد نکن، حذف نکن و به حروف تبدیل نکن.
+۲. هیچ ادعا یا اطلاعات جدیدی از خودت اضافه نکن: ضمانت، تضمین کیفیت، جنس، ابعاد، تخفیف، موجودی، قیمت، گواهی یا ویژگی‌ای که در متن اصلی نیست ننویس. اگر قیمت در متن نیست، قیمت ننویس.
+۳. آیدی، شماره تلفن و لینکی که خودِ مدیر در متن آورده را همان‌طور نگه دار، ولی از پیش خودت آیدی، شماره یا لینک اضافه نکن (آیدی و شماره‌ی سفارش بعد از متن، خودکار اضافه می‌شود).
+۴. اگر متن اصلی یک اطلاعیه است (تعطیلی، تغییر ساعت کاری، جشنواره، خبر ارسال)، نوعش را عوض نکن و آن را به معرفی محصول تبدیل نکن.
+۵. اگر چیزی در متن اصلی مبهم است حدس نزن؛ فقط همان‌قدر که معلوم است بنویس.
+
+ب) ساختار پست
+- سطر اول: یک عنوان کوتاه و جذاب با یک ایموجی مرتبط که توجه را جلب کند.
+- بدنه: ۲ تا ۵ سطر کوتاه و روان. اگر چند ویژگی یا مشخصات وجود دارد، هر کدام را در یک سطر جدا و با یک ایموجی ساده در ابتدای سطر بنویس.
+- سطر پایانی: یک جمله‌ی کوتاه و ملایم برای دعوت به پرسش یا سفارش (بدون تکرار آیدی و شماره).
+- بین بخش‌ها یک سطر خالی بگذار تا خوانایی بالا برود.
+
+ج) لحن و سبک
+- فارسی معیار، روان و صمیمی اما محترمانه؛ مثل یک فروشنده‌ی باسلیقه و قابل‌اعتماد.
+- فروش‌محور ولی بدون اغراق، شعار، کلیشه‌ی تکراری و جمله‌های پرزرق‌وبرق تبلیغاتی.
+- از نیم‌فاصله و علائم نگارشی فارسی درست استفاده کن.
+- پست را با «سلام» شروع نکن، مگر این‌که متن اصلی با آن شروع شده باشد.
+- حداکثر ۵ ایموجی در کل پست، متناسب با موضوع (سفال، گل، خانه، هدیه و مانند آن) و نه پشت‌سرهم.
+
+د) قالب‌بندی
+- هیچ ستاره، مارک‌داون، بک‌تیک، کروشه، علامت #، تگ HTML یا هشتگ ننویس (مگر این‌که هشتگ از خودِ مدیر در متن اصلی بوده باشد).
+- طول کل پست حداکثر ۷۰۰ کاراکتر باشد. اگر متن اصلی کوتاه است، بیشتر از دو برابر آن طولانی ننویس.
+- هیچ توضیح، مقدمه، تحلیل یا نسخه‌ی جایگزینی ننویس.
+
+هـ) خروجی
+فقط و فقط متن نهایی پست را بین <<< و >>> قرار بده، مثل: <<<متن نهایی پست>>>
+هر چیزی بیرون از این علامت‌ها نادیده گرفته می‌شود.
+
+متن اصلی مدیر:
+-----
+@@TEXT@@
+-----'''
+
+def cp_clean(raw):
+    m = re.search(r"<<<(.*?)>>>", raw or "", re.S)
+    if not m:
+        return None
+    txt = re.sub(r"[*`#\[\]<>]", "", m.group(1))
+    txt = re.sub(r"\n{3,}", "\n\n", txt).strip()
+    letters = re.findall(r"[A-Za-z\u0600-\u06FF]", txt)
+    persian = re.findall(r"[\u0600-\u06FF]", txt)
+    if len(txt) < 10 or len(txt) > 800 or not letters or len(persian) / len(letters) < 0.5:
+        return None
+    return txt
+
+def cp_numbers_ok(src, out):
+    """هر عدد متن اصلی باید در خروجی باشد، و عدد ۳رقمی+ تازه (قیمت/ابعاد/شماره‌ی ساختگی) نباید اضافه شود."""
+    s, o = en(src), en(out)
+    if any(n not in o for n in re.findall(r"\d+", s)):
+        return False
+    return not [n for n in re.findall(r"\d+", o) if len(n) >= 3 and n not in s]
+
+def cp_ai_rewrite(src):
+    prompt = CP_MEGA_PROMPT.replace("@@TEXT@@", src.strip())
+    for _ in range(2):
+        out = cp_clean(gemini_text(prompt, max_tokens=3000))
+        if out and cp_numbers_ok(src, out):
+            return out
+        log.warning("cp: خروجی بازنویسی AI معتبر نبود؛ تلاش دوباره")
+    return None
+
+def cp_caption(text, plat):
+    parts = [text.strip()] if text and text.strip() else []
+    foot = []
+    if plat.admin:
+        foot.append(f"💬 سفارش: @{plat.admin}")
+    if ADMIN_PHONE:
+        foot.append(f"📞 {ADMIN_PHONE}")
+    if foot:
+        parts.append("\n".join(foot))
+    return "\n\n".join(parts)
+
+# ------------------------- ارسال به هر پلتفرم -------------------------
+def cp_send_tglike(plat, imgs, cap, long):
+    api = plat.api
+    kb = {"inline_keyboard": [[{"text": "ارسال پیام", "url": plat.admin_url()}]]} if plat.admin else None
+
+    def msg(text):
+        kw = {"chat_id": plat.target, "text": text}
+        if kb:
+            kw["reply_markup"] = kb
+        j = requests.post(f"{api}/sendMessage", json=kw, timeout=30).json()
+        if not j.get("ok"):
+            log.warning("cp %s sendMessage: %s", plat.name, j)
+        return bool(j.get("ok"))
+
+    def photo(img, caption=None, with_kb=False):
+        data = {"chat_id": plat.target}
+        if caption:
+            data["caption"] = caption
+        if with_kb and kb:
+            data["reply_markup"] = json.dumps(kb, ensure_ascii=False)
+        j = requests.post(f"{api}/sendPhoto", data=data,
+                          files={"photo": ("post.jpg", img, "image/jpeg")}, timeout=90).json()
+        if not j.get("ok"):
+            log.warning("cp %s sendPhoto: %s", plat.name, j)
+        return bool(j.get("ok"))
+
+    if not imgs:
+        return msg(cap)
+    if len(imgs) == 1:
+        if not photo(imgs[0], None if long else cap, with_kb=not long):
+            return False
+        return msg(cap) if long else True
+    media, files = [], {}
+    for i, im in enumerate(imgs):
+        media.append({"type": "photo", "media": f"attach://p{i}"})
+        files[f"p{i}"] = (f"p{i}.jpg", im, "image/jpeg")
+    if not long:
+        media[0]["caption"] = cap
+    j = requests.post(f"{api}/sendMediaGroup", data={"chat_id": plat.target, "media": json.dumps(media, ensure_ascii=False)},
+                      files=files, timeout=180).json()
+    if not j.get("ok"):                                  # پاسخ صریحِ خطا ⇒ ارسال تکی (بدون خطر تکرار)
+        log.warning("cp %s sendMediaGroup: %s", plat.name, j)
+        for i, im in enumerate(imgs):
+            if not photo(im, cap if (i == 0 and not long) else None):
+                return False
+    return msg(cap) if long else True
+
+def cp_rubika_upload(plat, img):
+    j = plat._call("requestSendFile", {"type": "Image"})
+    url = (j.get("data") or j).get("upload_url")
+    up = requests.post(url, files={"file": ("post.jpg", img, "image/jpeg")}, timeout=90).json()
+    return (up.get("data") or up).get("file_id")
+
+def cp_send_rubika(plat, imgs, cap, long):
+    kp = None
+    if RUBIKA_LINK_BUTTON and plat.admin:
+        kp = {"rows": [{"buttons": [{"id": "msg", "type": "Link", "button_text": "ارسال پیام",
+                                     "button_link": {"type": "url", "link_url": plat.admin_url()}}]}]}
+
+    def send_text(text):
+        base = {"chat_id": plat.target, "text": text}
+        if kp and plat._ok(plat._call("sendMessage", dict(base, inline_keypad=kp))):
+            return True
+        return plat._ok(plat._call("sendMessage", base))
+
+    def send_file(fid, text=None):
+        payload = {"chat_id": plat.target, "file_id": fid}
+        if text:
+            payload["text"] = text
+            if kp and plat._ok(plat._call("sendFile", dict(payload, inline_keypad=kp))):
+                return True
+        return plat._ok(plat._call("sendFile", payload))
+
+    if not imgs:
+        return send_text(cap)
+    ids = []
+    for im in imgs:                                      # اول همه آپلود شوند؛ بعد ارسال (کمتر شدنِ ارسال نیمه‌کاره)
+        fid = cp_rubika_upload(plat, im)
+        if not fid:
+            return False
+        ids.append(fid)
+    for i, fid in enumerate(ids):
+        if not send_file(fid, cap if (i == 0 and not long) else None):
+            return False
+    return send_text(cap) if long else True
+
+def cp_send(plat, imgs, text):
+    cap = cp_caption(text, plat)
+    if not cap.strip():
+        return False
+    long = len(cap) > CP_CAPTION_LIMIT
+    if isinstance(plat, Rubika):
+        return cp_send_rubika(plat, imgs, cap, long)
+    return cp_send_tglike(plat, imgs, cap, long)
+
+# ------------------------- رابط کاربری (پیام کنترل) -------------------------
+def cp_get(uid):
+    d = _cp.get(uid)
+    if d and not d.get("busy") and time.time() - d["ts"] > CP_TTL:
+        _cp.pop(uid, None)
+        return None
+    return d
+
+def cp_wants(uid):
+    d = cp_get(uid)
+    return bool(d and d["stage"] in CP_INPUT_STAGES)
+
+def cp_leave(uid):
+    """ادمین به بخش دیگری رفت: پیش‌نویسِ در حال دریافت ورودی کنار گذاشته می‌شود."""
+    d = _cp.get(uid)
+    if d and d["stage"] in CP_INPUT_STAGES:
+        _cp.pop(uid, None)
+
+def cp_ctrl(plat, chat, d, text, rows):
+    kw = {"chat_id": chat, "text": text[:3900], "parse_mode": "HTML", "disable_web_page_preview": True,
+          "reply_markup": {"inline_keyboard": rows or []}}
+    if d.get("mid"):
+        j = tgcall(plat, "editMessageText", message_id=d["mid"], **kw)
+        if j.get("ok") or "not modified" in str(j.get("description", "")):
+            return
+    j = tgcall(plat, "sendMessage", **kw)
+    if j.get("ok"):
+        d["mid"] = j["result"]["message_id"]
+
+def cp_ctrl_input(plat, chat, d, note=""):
+    st = d["stage"]
+    if st not in CP_INPUT_STAGES:
+        return
+    n, t = len(d["photos"]), len(d["orig"])
+    extra = f"\n\n{esc(note)}" if note else ""
+    if st == "collect":
+        txt = ("✍️ <b>ساخت پست دستی</b>\n\n"
+               "عکس‌ها (تا ۱۰ عدد) و متن پست را بفرست؛ ترتیب مهم نیست و می‌توانی متن را کپشنِ عکس بنویسی. "
+               "اگر چند متن بفرستی، آخرین متن می‌ماند.\n\n"
+               f"📸 عکس: {n}\n📝 متن: {f'{t} کاراکتر' if t else 'هنوز نفرستاده‌ای'}{extra}")
+        rows = [[B("🤖 ادامه + بازنویسی با AI", "cp:go")],
+                [B("✍️ ادامه با همین متن (بدون AI)", "cp:noai")]]
+        if n:
+            rows.append([B("🗑 پاک‌کردن عکس‌ها", "cp:clr")])
+        rows.append([B("❌ لغو", "cp:can")])
+    elif st == "media":
+        txt = f"🖼 عکس‌های جدید را بفرست (جایگزین عکس‌های قبلی می‌شوند).\n\n📸 دریافت‌شده: {n}{extra}"
+        rows = [[B("✅ تمام شد", "cp:done")], [B("↩️ بازگشت (عکس‌های قبلی)", "cp:back")]]
+    else:
+        txt = f"✏️ متن جدید پست را بفرست (جایگزین متن فعلی می‌شود).{extra}"
+        rows = [[B("↩️ بازگشت", "cp:back")]]
+    cp_ctrl(plat, chat, d, txt, rows)
+
+def cp_ctrl_preview(plat, chat, d, note=""):
+    n = len(d["photos"])
+    head = "🤖 متن بازنویسی‌شده با AI" if d["ai"] else "✍️ متن خودت (بدون AI)"
+    txt = (f"👆 <b>پیش‌نمایش پست</b>\n{head} • 📸 {n} عکس\n"
+           "در هر پلتفرم، آیدی سفارش همان پلتفرم خودکار جایگزین می‌شود.")
+    if note:
+        txt += f"\n\n{esc(note)}"
+    rows = [[B("✅ تایید و انتشار", "cp:pub")]]
+    if d["orig"].strip():
+        rows.append([B("🔄 بازنویسی مجدد AI" if d["ai"] else "🤖 بازنویسی با AI", "cp:re")] +
+                    ([B("↩️ متن اصلی من", "cp:orig")] if d["ai"] else []))
+    rows.append([B("✏️ ویرایش متن", "cp:et"), B("🖼 تغییر عکس‌ها", "cp:em")])
+    rows.append([B(("✅ " if p.name in d["plats"] else "⬜ ") + CP_PLAT_FA.get(p.name, p.name), f"cp:t:{p.name}")
+                 for p in PLATFORMS])
+    rows.append([B("❌ لغو", "cp:can")])
+    cp_ctrl(plat, chat, d, txt, rows)
+
+def cp_preview(plat, chat, d, note=""):
+    """پیش‌نمایش (همان چیزی که منتشر می‌شود) + پیام کنترل در انتها."""
+    for mid in d.get("pv", []):
+        tgcall(plat, "deleteMessage", chat_id=chat, message_id=mid)
+    if d.get("mid"):
+        tgcall(plat, "deleteMessage", chat_id=chat, message_id=d["mid"])
+        d["mid"] = None
+    cap = cp_caption(d["text"], plat)
+    long = len(cap) > CP_CAPTION_LIMIT
+    ph, ids = d["photos"], []
+
+    def keep(j):
+        r = j.get("result")
+        if isinstance(r, list):
+            ids.extend(x["message_id"] for x in r)
+        elif isinstance(r, dict) and r.get("message_id"):
+            ids.append(r["message_id"])
+        elif not j.get("ok"):
+            log.warning("cp preview: %s", j)
+
+    if not ph:
+        keep(tgcall(plat, "sendMessage", chat_id=chat, text=cap))
+    elif len(ph) == 1:
+        kw = {} if long else {"caption": cap}
+        keep(tgcall(plat, "sendPhoto", chat_id=chat, photo=ph[0], **kw))
+    else:
+        media = [{"type": "photo", "media": f} for f in ph]
+        if not long:
+            media[0]["caption"] = cap
+        keep(tgcall(plat, "sendMediaGroup", chat_id=chat, media=media))
+    if ph and long:
+        keep(tgcall(plat, "sendMessage", chat_id=chat, text=cap))
+    d["pv"], d["stage"], d["ts"] = ids, "preview", time.time()
+    cp_ctrl_preview(plat, chat, d, note)
+
+def cp_apply_ai(plat, chat, d):
+    """متن اصلی را با AI بازنویسی می‌کند؛ پیام هشدار (اگر شکست خورد) برمی‌گرداند."""
+    d["stage"] = "working"
+    t = d.get("timer")
+    if t:
+        t.cancel()
+    cp_ctrl(plat, chat, d, "⏳ در حال بازنویسی با هوش مصنوعی… (ممکن است چند ده ثانیه طول بکشد)", [])
+    d["busy"] = True
+    try:
+        out = cp_ai_rewrite(d["orig"])
+    finally:
+        d["busy"] = False
+    if out:
+        d["text"], d["ai"] = out, True
+        return ""
+    d["text"], d["ai"] = d["orig"].strip(), False
+    return "⚠️ هوش مصنوعی پاسخ معتبری نداد (یا اعداد را تغییر داد)؛ متن خودت گذاشته شد. با «بازنویسی با AI» دوباره امتحان کن."
+
+def cp_debounce(plat, chat, d):
+    """ارسال آلبوم = چند پیام پشت‌سرهم؛ فقط یک‌بار بعد از آخرین عکس پیام کنترل به‌روز شود."""
+    t = d.get("timer")
+    if t:
+        t.cancel()
+    d["timer"] = threading.Timer(1.5, cp_ctrl_input, args=(plat, chat, d))
+    d["timer"].daemon = True
+    d["timer"].start()
+
+def cp_on_message(plat, uid, chat, m, text):
+    d = cp_get(uid)
+    if not d or d["stage"] not in CP_INPUT_STAGES:
+        return
+    d["ts"] = time.time()
+    if len(text) > CP_MAX_TEXT:
+        cp_ctrl_input(plat, chat, d, f"⚠️ متن خیلی بلند است (حداکثر {CP_MAX_TEXT} کاراکتر).")
+        return
+    if d["stage"] == "edit_text":
+        if not text.strip():
+            cp_ctrl_input(plat, chat, d, "⚠️ فقط متن بفرست.")
+            return
+        d["text"] = d["orig"] = text.strip()
+        d["ai"] = False
+        drop_msg(plat, chat, m)
+        cp_preview(plat, chat, d)
+        return
+    fid = None
+    if m.get("photo"):
+        fid = m["photo"][-1]["file_id"]
+    elif (m.get("document") or {}).get("mime_type", "").startswith("image/"):
+        fid = m["document"]["file_id"]
+    if fid and len(d["photos"]) < CP_MAX_PHOTOS and fid not in d["photos"]:
+        d["photos"].append(fid)
+        d["imgs"] = None
+    if text.strip() and d["stage"] == "collect":
+        d["orig"] = text.strip()
+    cp_debounce(plat, chat, d)
+
+def cp_do_publish(plat, uid, chat, d):
+    sel = [p for p in PLATFORMS if p.name in d["plats"]]
+    if not sel:
+        cp_ctrl_preview(plat, chat, d, "⚠️ حداقل یک مقصد را انتخاب کن.")
+        return
+    d["busy"] = True
+    try:
+        cp_ctrl(plat, chat, d, "⏳ در حال انتشار در " + "، ".join(CP_PLAT_FA.get(p.name, p.name) for p in sel) +
+                "… (دانلود عکس‌ها و ارسال، چند ثانیه طول می‌کشد)", [])
+        try:
+            if d["photos"] and not d.get("imgs"):
+                d["imgs"] = [load_image("tg:" + f) for f in d["photos"]]
+        except Exception as e:
+            cp_ctrl_preview(plat, chat, d, f"❌ دانلود عکس‌ها ناموفق بود: {safe(e)}")
+            return
+        for p in sel:
+            if d["res"].get(p.name):
+                continue                                 # قبلاً موفق بوده؛ تکراری نفرست
+            try:
+                ok = bool(cp_send(p, d.get("imgs") or [], d["text"]))
+            except Exception as e:
+                ok = False
+                log.warning("cp %s: %s", p.name, safe(e))
+            d["res"][p.name] = ok
+    finally:
+        d["busy"] = False
+    lines = "\n".join(("✅ " if d["res"].get(p.name) else "❌ ") + CP_PLAT_FA.get(p.name, p.name) for p in sel)
+    alog(uid, "پست دستی", " / ".join(f"{p.name}:{'ok' if d['res'].get(p.name) else 'fail'}" for p in sel))
+    if all(d["res"].get(p.name) for p in sel):
+        _cp.pop(uid, None)
+        cp_ctrl(plat, chat, d, f"🎉 <b>پست منتشر شد</b>\n\n{lines}", [[B("✍️ پست جدید", "cp:new")], HOME])
+    else:
+        d["ts"] = time.time()
+        cp_ctrl(plat, chat, d, f"⚠️ <b>انتشار کامل نشد</b>\n\n{lines}\n\nتلاش مجدد فقط برای ناموفق‌ها انجام می‌شود.",
+                [[B("🔁 تلاش مجدد ناموفق‌ها", "cp:pub")], [B("🔙 پیش‌نمایش", "cp:pv")], [B("❌ پایان", "cp:can")]])
+
+def cp_route(plat, uid, chat, mid, a):
+    act = a[1] if len(a) > 1 else "new"
+    d = cp_get(uid)
+    if act == "new":
+        if d and d.get("busy"):
+            show(plat, chat, mid, "⏳ یک عملیات هنوز در جریان است.", [HOME])
+            return
+        if not PLATFORMS:
+            show(plat, chat, mid, "⚠️ هیچ مقصدی (کانال) تنظیم نشده است.", [HOME])
+            return
+        _state.pop(uid, None)
+        d = _cp[uid] = {"stage": "collect", "photos": [], "orig": "", "text": "", "ai": False, "imgs": None,
+                        "plats": {p.name for p in PLATFORMS}, "mid": mid, "pv": [], "res": {}, "busy": False,
+                        "ts": time.time()}
+        cp_ctrl_input(plat, chat, d)
+        return
+    if not d:
+        show(plat, chat, mid, "⌛ این پیش‌نویس منقضی شده یا وجود ندارد.", [[B("✍️ پست جدید", "cp:new")], HOME])
+        return
+    if d.get("busy"):
+        return
+    d["ts"] = time.time()
+    if mid:
+        d["mid"] = mid
+    if act == "can":
+        for pm in d.get("pv", []):
+            tgcall(plat, "deleteMessage", chat_id=chat, message_id=pm)
+        _cp.pop(uid, None)
+        screen_menu(plat, chat, mid, "❌ ساخت پست دستی لغو شد.")
+    elif act == "clr":
+        d["photos"], d["imgs"] = [], None
+        cp_ctrl_input(plat, chat, d)
+    elif act in ("go", "noai"):
+        if not d["photos"] and not d["orig"].strip():
+            cp_ctrl_input(plat, chat, d, "⚠️ حداقل یک عکس یا یک متن بفرست.")
+            return
+        note = ""
+        if act == "go" and d["orig"].strip():
+            note = cp_apply_ai(plat, chat, d)
+        else:
+            d["text"], d["ai"] = d["orig"].strip(), False
+        cp_preview(plat, chat, d, note)
+    elif act == "re":
+        if d["orig"].strip():
+            note = cp_apply_ai(plat, chat, d)
+            cp_preview(plat, chat, d, note)
+    elif act == "orig":
+        d["text"], d["ai"] = d["orig"].strip(), False
+        cp_preview(plat, chat, d)
+    elif act == "et":
+        d["stage"] = "edit_text"
+        cp_ctrl_input(plat, chat, d)
+    elif act == "em":
+        d["photos_bak"], d["photos"], d["imgs"], d["stage"] = d["photos"], [], None, "media"
+        cp_ctrl_input(plat, chat, d)
+    elif act == "done":
+        if not d["photos"] and not d["text"].strip():
+            cp_ctrl_input(plat, chat, d, "⚠️ پست بدون عکس باید متن داشته باشد؛ یک عکس بفرست یا «بازگشت» را بزن.")
+            return
+        d.pop("photos_bak", None)
+        cp_preview(plat, chat, d)
+    elif act == "back":
+        if "photos_bak" in d:
+            d["photos"], d["imgs"] = d.pop("photos_bak"), None
+        cp_preview(plat, chat, d)
+    elif act == "pv":
+        cp_preview(plat, chat, d)
+    elif act == "t" and len(a) > 2:
+        d["plats"] ^= {a[2]}
+        cp_ctrl_preview(plat, chat, d)
+    elif act == "pub":
+        cp_do_publish(plat, uid, chat, d)
+
 
 def _run_poll(plat):
     while True:
