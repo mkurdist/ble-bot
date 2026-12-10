@@ -2433,6 +2433,10 @@ def _run_poll(plat):
 # ------------------------- وب‌سرور (برای UptimeRobot) -------------------------
 app = Flask(__name__)
 
+# مینی‌اپ مدیریتی در یک ماژول مستقل؛ منطق و مسیرهای ربات موجود دست‌نخورده می‌مانند.
+from miniapp import mini as miniapp_blueprint
+app.register_blueprint(miniapp_blueprint)
+
 @app.get("/")
 def home():
     return "ok"
