@@ -45,6 +45,12 @@ ADMIN_USERNAME = env("ADMIN_USERNAME", "").lstrip("@")
 ADMIN_PHONE = env("ADMIN_PHONE", "")
 POST_TIMES = [t.strip() for t in env("POST_TIMES", "10:00,13:00,16:00,19:00,21:00").split(",") if t.strip()]
 RUBIKA_LINK_BUTTON = env("RUBIKA_LINK_BUTTON", "true").lower() == "true"   # دکمه‌ی شیشه‌ای روبیکا؛ اگر خطا داد خودکار بدون دکمه می‌فرستد
+RUBIKA_PROXY = env("RUBIKA_PROXY", "").strip()   # اختیاری، مثل http://1.2.3.4:8080 ؛ فقط درخواست‌های روبیکا از آن رد می‌شود
+
+
+def _rb_proxies(proxy=None):
+    px = (RUBIKA_PROXY if proxy is None else proxy).strip()
+    return {"http": px, "https": px} if px else None
 ORDER_MODE = env("ORDER_MODE", "random")               # random | sequential
 CATCHUP_MINUTES = int(env("CATCHUP_MINUTES", "180"))   # اگر سرور خواب بود تا چند دقیقه دیرتر هم پست بزند
 TZ = ZoneInfo(env("TZ_NAME", "Asia/Tehran"))
@@ -419,7 +425,8 @@ class Rubika(Platform):
         super().__init__(*a)
         self._seen = {}                       # آپدیت‌های پردازش‌شده (ضد اجرای تکراری)
     def _call(self, method, payload):
-        r = requests.post(f"https://botapi.rubika.ir/v3/{self.token}/{method}", json=payload, timeout=40)
+        r = requests.post(f"https://botapi.rubika.ir/v3/{self.token}/{method}", json=payload, timeout=40,
+                          proxies=_rb_proxies())
         return r.json()
     @staticmethod
     def _ok(j):
@@ -442,7 +449,8 @@ class Rubika(Platform):
             try:
                 j = self._call("requestSendFile", {"type": "Image"})
                 upload_url = (j.get("data") or j).get("upload_url")
-                up = requests.post(upload_url, files={"file": ("product.jpg", img, "image/jpeg")}, timeout=90).json()
+                up = requests.post(upload_url, files={"file": ("product.jpg", img, "image/jpeg")}, timeout=90,
+                                   proxies=_rb_proxies()).json()
                 file_id = (up.get("data") or up).get("file_id")
                 if file_id:
                     payload = {"chat_id": self.target, "file_id": file_id, "text": text}
@@ -2457,7 +2465,8 @@ def rubika_id():
     if not tok:
         return Response("RUBIKA_TOKEN تنظیم نشده", 400, mimetype="text/plain; charset=utf-8")
     try:
-        r = requests.post(f"https://botapi.rubika.ir/v3/{tok}/getUpdates", json={"limit": 50}, timeout=30)
+        r = requests.post(f"https://botapi.rubika.ir/v3/{tok}/getUpdates", json={"limit": 50}, timeout=30,
+                          proxies=_rb_proxies())
         data = r.json()
     except Exception as e:
         return Response(f"خطا: {e}", 500, mimetype="text/plain; charset=utf-8")
@@ -2482,6 +2491,16 @@ def net_check():
     key = env("SETUP_KEY")
     if not key or not hmac.compare_digest(request.args.get("key", ""), key):
         return "forbidden", 403
+    def via_proxy(px):
+        t0 = time.time()
+        try:
+            r = requests.get("https://botapi.rubika.ir/", proxies=_rb_proxies(px), timeout=(10, 15))
+            return f"rubika-api (با پروکسی): HTTP {r.status_code} در {time.time() - t0:.1f} ثانیه"
+        except Exception as e:
+            return f"rubika-api (با پروکسی): ❌ {type(e).__name__} بعد از {time.time() - t0:.1f} ثانیه"
+    qp = request.args.get("proxy", "").strip()
+    if qp:                                       # فقط تست سریع همین پروکسی (مثل ?proxy=http://1.2.3.4:8080)
+        return Response(via_proxy(qp), mimetype="text/plain; charset=utf-8")
     out = []
     for name, url in (("bale", "https://tapi.bale.ai/"), ("telegram", "https://api.telegram.org/"),
                       ("rubika-api", "https://botapi.rubika.ir/"), ("rubika-site", "https://rubika.ir/")):
@@ -2496,6 +2515,8 @@ def net_check():
     except Exception as e:
         ip = f"نامشخص ({type(e).__name__})"
     out.append(f"IP خروجی سرور: {ip}")
+    if RUBIKA_PROXY:
+        out.append(via_proxy(RUBIKA_PROXY))
     return Response("\n".join(out), mimetype="text/plain; charset=utf-8")
 
 _started = False
