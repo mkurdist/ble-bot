@@ -2475,6 +2475,29 @@ def rubika_id():
                "پاسخ خام روبیکا:", json.dumps(data, ensure_ascii=False)[:1500]]
     return Response("\n".join(out), mimetype="text/plain; charset=utf-8")
 
+@app.get("/net-check")
+def net_check():
+    """تست اتصال سرور به بله/تلگرام/روبیکا. فقط با SETUP_KEY کار می‌کند؛ بعد از استفاده SETUP_KEY را حذف کنید."""
+    from flask import request, Response
+    key = env("SETUP_KEY")
+    if not key or not hmac.compare_digest(request.args.get("key", ""), key):
+        return "forbidden", 403
+    out = []
+    for name, url in (("bale", "https://tapi.bale.ai/"), ("telegram", "https://api.telegram.org/"),
+                      ("rubika-api", "https://botapi.rubika.ir/"), ("rubika-site", "https://rubika.ir/")):
+        t0 = time.time()
+        try:
+            r = requests.get(url, timeout=(10, 10))
+            out.append(f"{name}: HTTP {r.status_code} در {time.time() - t0:.1f} ثانیه")
+        except Exception as e:
+            out.append(f"{name}: ❌ {type(e).__name__} بعد از {time.time() - t0:.1f} ثانیه")
+    try:
+        ip = requests.get("https://api.ipify.org", timeout=10).text.strip()
+    except Exception as e:
+        ip = f"نامشخص ({type(e).__name__})"
+    out.append(f"IP خروجی سرور: {ip}")
+    return Response("\n".join(out), mimetype="text/plain; charset=utf-8")
+
 _started = False
 def start_background():
     global _started
