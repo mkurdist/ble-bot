@@ -24,6 +24,8 @@ from zoneinfo import ZoneInfo
 import requests
 from flask import Flask, jsonify
 
+from proxy_pool import ProxyPool, DEFAULT_COUNTRIES
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("bot")
 
@@ -45,12 +47,37 @@ ADMIN_USERNAME = env("ADMIN_USERNAME", "").lstrip("@")
 ADMIN_PHONE = env("ADMIN_PHONE", "")
 POST_TIMES = [t.strip() for t in env("POST_TIMES", "10:00,13:00,16:00,19:00,21:00").split(",") if t.strip()]
 RUBIKA_LINK_BUTTON = env("RUBIKA_LINK_BUTTON", "true").lower() == "true"   # دکمه‌ی شیشه‌ای روبیکا؛ اگر خطا داد خودکار بدون دکمه می‌فرستد
-RUBIKA_PROXY = env("RUBIKA_PROXY", "").strip()   # اختیاری، مثل http://1.2.3.4:8080 ؛ فقط درخواست‌های روبیکا از آن رد می‌شود
+# پروکسی خودکار روبیکا (سرور خارج از ایران به روبیکا وصل نمی‌شود)
+RUBIKA_PROXY_MODE = env("RUBIKA_PROXY_MODE", "auto").strip().lower()   # auto = پروکسی خودکار | off = اتصال مستقیم (مثلاً روی سرور ایران)
+RB_POOL = ProxyPool(env("PROXY_COUNTRIES", DEFAULT_COUNTRIES),        # اولویت کشورها؛ پیش‌فرض: ایران، ارمنستان و همسایه‌ها
+                    sources=[x for x in re.split(r"[\s,]+", env("PROXY_SOURCES", "")) if x] or None,
+                    seed_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "proxy_seed.csv"),
+                    manual=env("RUBIKA_PROXY", ""))                    # اختیاری: پروکسی(های) دستی، با کاما
 
 
-def _rb_proxies(proxy=None):
-    px = (RUBIKA_PROXY if proxy is None else proxy).strip()
-    return {"http": px, "https": px} if px else None
+def rb_http(method, url, idempotent=False, **kw):
+    """درخواست به روبیکا از راه پروکسیِ خودکار. پروکسی خراب کنار گذاشته می‌شود و بعدی امتحان می‌شود.
+    ارسال پیام/فایل (idempotent=False) فقط وقتی تکرار می‌شود که مطمئنیم درخواست به روبیکا نرسیده (خطای اتصال به پروکسی)."""
+    if RUBIKA_PROXY_MODE == "off":
+        return requests.request(method, url, **kw)
+    last = None
+    for _ in range(3):
+        px = RB_POOL.get()
+        if not px:
+            raise RuntimeError("پروکسی کارآمدی برای روبیکا پیدا نشد")
+        try:
+            r = requests.request(method, url, proxies={"http": px, "https": px}, **kw)
+            RB_POOL.ok(px)
+            return r
+        except (requests.exceptions.ProxyError, requests.exceptions.ConnectTimeout) as e:
+            RB_POOL.fail(px, e)
+            last = e
+        except requests.exceptions.RequestException as e:
+            RB_POOL.fail(px, e)
+            if not idempotent:
+                raise
+            last = e
+    raise last
 ORDER_MODE = env("ORDER_MODE", "random")               # random | sequential
 CATCHUP_MINUTES = int(env("CATCHUP_MINUTES", "180"))   # اگر سرور خواب بود تا چند دقیقه دیرتر هم پست بزند
 TZ = ZoneInfo(env("TZ_NAME", "Asia/Tehran"))
@@ -425,8 +452,8 @@ class Rubika(Platform):
         super().__init__(*a)
         self._seen = {}                       # آپدیت‌های پردازش‌شده (ضد اجرای تکراری)
     def _call(self, method, payload):
-        r = requests.post(f"https://botapi.rubika.ir/v3/{self.token}/{method}", json=payload, timeout=40,
-                          proxies=_rb_proxies())
+        r = rb_http("POST", f"https://botapi.rubika.ir/v3/{self.token}/{method}", json=payload, timeout=(12, 40),
+                    idempotent=method in ("requestSendFile", "getUpdates", "getChat"))
         return r.json()
     @staticmethod
     def _ok(j):
@@ -449,8 +476,8 @@ class Rubika(Platform):
             try:
                 j = self._call("requestSendFile", {"type": "Image"})
                 upload_url = (j.get("data") or j).get("upload_url")
-                up = requests.post(upload_url, files={"file": ("product.jpg", img, "image/jpeg")}, timeout=90,
-                                   proxies=_rb_proxies()).json()
+                up = rb_http("POST", upload_url, idempotent=True, files={"file": ("product.jpg", img, "image/jpeg")},
+                             timeout=(12, 90)).json()
                 file_id = (up.get("data") or up).get("file_id")
                 if file_id:
                     payload = {"chat_id": self.target, "file_id": file_id, "text": text}
@@ -2114,7 +2141,7 @@ def cp_send_tglike(plat, imgs, cap, long):
 def cp_rubika_upload(plat, img):
     j = plat._call("requestSendFile", {"type": "Image"})
     url = (j.get("data") or j).get("upload_url")
-    up = requests.post(url, files={"file": ("post.jpg", img, "image/jpeg")}, timeout=90).json()
+    up = rb_http("POST", url, idempotent=True, files={"file": ("post.jpg", img, "image/jpeg")}, timeout=(12, 90)).json()
     return (up.get("data") or up).get("file_id")
 
 def cp_send_rubika(plat, imgs, cap, long):
@@ -2465,8 +2492,8 @@ def rubika_id():
     if not tok:
         return Response("RUBIKA_TOKEN تنظیم نشده", 400, mimetype="text/plain; charset=utf-8")
     try:
-        r = requests.post(f"https://botapi.rubika.ir/v3/{tok}/getUpdates", json={"limit": 50}, timeout=30,
-                          proxies=_rb_proxies())
+        r = rb_http("POST", f"https://botapi.rubika.ir/v3/{tok}/getUpdates", json={"limit": 50}, timeout=(12, 30),
+                    idempotent=True)
         data = r.json()
     except Exception as e:
         return Response(f"خطا: {e}", 500, mimetype="text/plain; charset=utf-8")
@@ -2486,21 +2513,37 @@ def rubika_id():
 
 @app.get("/net-check")
 def net_check():
-    """تست اتصال سرور به بله/تلگرام/روبیکا. فقط با SETUP_KEY کار می‌کند؛ بعد از استفاده SETUP_KEY را حذف کنید."""
+    """تست اتصال سرور به بله/تلگرام/روبیکا. فقط با SETUP_KEY کار می‌کند؛ بعد از استفاده SETUP_KEY را حذف کنید.
+    ?pool=1 → جست‌وجوی پروکسی خودکار و گزارش آن | ?proxy=http://ip:port → تست سریع یک پروکسی مشخص"""
     from flask import request, Response
     key = env("SETUP_KEY")
     if not key or not hmac.compare_digest(request.args.get("key", ""), key):
         return "forbidden", 403
+    txt = lambda s: Response(s, mimetype="text/plain; charset=utf-8")
+
     def via_proxy(px):
         t0 = time.time()
         try:
-            r = requests.get("https://botapi.rubika.ir/", proxies=_rb_proxies(px), timeout=(10, 15))
+            r = requests.get("https://botapi.rubika.ir/", proxies={"http": px, "https": px}, timeout=(10, 15))
             return f"rubika-api (با پروکسی): HTTP {r.status_code} در {time.time() - t0:.1f} ثانیه"
         except Exception as e:
             return f"rubika-api (با پروکسی): ❌ {type(e).__name__} بعد از {time.time() - t0:.1f} ثانیه"
+
     qp = request.args.get("proxy", "").strip()
-    if qp:                                       # فقط تست سریع همین پروکسی (مثل ?proxy=http://1.2.3.4:8080)
-        return Response(via_proxy(qp), mimetype="text/plain; charset=utf-8")
+    if qp:
+        return txt(via_proxy(qp))
+    if request.args.get("pool"):
+        t0 = time.time()
+        px = RB_POOL.get()
+        st = RB_POOL.status()
+        ls = st["last_search"] or {}
+        out = [f"پروکسی انتخاب‌شده: {px or '❌ هیچ'} ({ls.get('iso') or '-'}) در {time.time() - t0:.0f} ثانیه",
+               f"تست‌شده: {ls.get('tested', 0)} از {ls.get('candidates', 0)} کاندید | کنار گذاشته‌شده: {st['bad']}",
+               "کاندید به تفکیک کشور: " + (", ".join(f"{k}={v}" for k, v in st["candidates"].items()) or "هیچ"),
+               "پشتیبانی SOCKS: " + ("بله" if st["socks_support"] else "خیر (PySocks نصب نیست)"),
+               "منابع آنلاین (تعداد پروکسی هر آدرس):"]
+        out += [f"  {n:>4}  {u}" for u, n in st["sources"].items()]
+        return txt("\n".join(out))
     out = []
     for name, url in (("bale", "https://tapi.bale.ai/"), ("telegram", "https://api.telegram.org/"),
                       ("rubika-api", "https://botapi.rubika.ir/"), ("rubika-site", "https://rubika.ir/")):
@@ -2515,9 +2558,8 @@ def net_check():
     except Exception as e:
         ip = f"نامشخص ({type(e).__name__})"
     out.append(f"IP خروجی سرور: {ip}")
-    if RUBIKA_PROXY:
-        out.append(via_proxy(RUBIKA_PROXY))
-    return Response("\n".join(out), mimetype="text/plain; charset=utf-8")
+    out.append(f"حالت پروکسی روبیکا: {RUBIKA_PROXY_MODE} | پروکسی فعلی: {RB_POOL._current or '-'}")
+    return txt("\n".join(out))
 
 _started = False
 def start_background():
