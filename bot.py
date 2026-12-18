@@ -55,13 +55,18 @@ RB_POOL = ProxyPool(env("PROXY_COUNTRIES", DEFAULT_COUNTRIES),        # اولو
                     manual=env("RUBIKA_PROXY", ""))                    # اختیاری: پروکسی(های) دستی، با کاما
 
 
+def rb_proxy_on():
+    """کلید روشن/خاموش پروکسی در منوی تنظیمات تلگرام (پیش‌فرض روشن). RUBIKA_PROXY_MODE=off در سرور همیشه اولویت دارد."""
+    return RUBIKA_PROXY_MODE != "off" and cfg("cfg_rb_proxy", "1") == "1"
+
+
 def rb_http(method, url, idempotent=False, **kw):
     """درخواست به روبیکا از راه پروکسیِ خودکار. پروکسی خراب کنار گذاشته می‌شود و بعدی امتحان می‌شود.
     ارسال پیام/فایل (idempotent=False) فقط وقتی تکرار می‌شود که مطمئنیم درخواست به روبیکا نرسیده (خطای اتصال به پروکسی)."""
-    if RUBIKA_PROXY_MODE == "off":
+    if not rb_proxy_on():                                    # اتصال مستقیم، مثل قبل
         return requests.request(method, url, **kw)
     last = None
-    for _ in range(3):
+    for _ in range(4):
         px = RB_POOL.get()
         if not px:
             raise RuntimeError("پروکسی کارآمدی برای روبیکا پیدا نشد")
@@ -996,6 +1001,20 @@ def publish(p, body, img, plats, done=None, on_result=None, batch="", source="",
     return results
 
 # ------------------------- ارسال یک اسلات چرخه‌ای (همان رفتار قبلی) -------------------------
+def _retry_failed(p, body, img, plats, results, batch):
+    """پلتفرمی که شکست خورد (مثلاً روبیکا با پروکسی ناپایدار) چند دقیقه بعد دوباره امتحان می‌شود.
+    پلتفرم‌هایی که قبلاً موفق بوده‌اند دوباره نمی‌فرستند."""
+    for delay in (150, 420):
+        time.sleep(delay)
+        todo = [pl for pl in plats if not results.get(pl.name)]
+        if not todo:
+            return
+        try:
+            results = publish(p, body, img, todo, done=results, batch=batch, source="retry")
+            log.info("تلاش مجدد: %s", " ".join(f"{k}:{'✅' if v else '❌'}" for k, v in results.items()))
+        except Exception as e:
+            log.warning("retry: %s", safe(e))
+
 def _do_post(slot_key):
     plats = active_platforms()
     if not plats:
@@ -1018,6 +1037,9 @@ def _do_post(slot_key):
         img = None
     source = "manual" if slot_key.startswith("manual_") else "slot"
     results = publish(p, body, img, plats, batch=f"s:{slot_key}", source=source)
+    if any(results.values()) and not all(results.values()):
+        threading.Thread(target=_retry_failed, args=(p, body, img, plats, dict(results), f"s:{slot_key}"),
+                         daemon=True).start()
     summary = " ".join(f"{k}:{'✅' if v else '❌'}" for k, v in results.items())
     if any(results.values()):
         try:
@@ -1604,6 +1626,17 @@ def screen_settings(plat, chat, mid):
     best = cfg("cfg_ai_best", "0") == "1"
     lines.append(f"<b>انتخاب خودکار بهترین متن:</b> {'✅ روشن (۳ متن می‌نویسد و بهترین را خودش انتخاب می‌کند)' if best else '⏸ خاموش (یک متن)'}")
     rows.append([B("🤖 انتخاب خودکار بهترین متن: " + ("خاموش‌کردن" if best else "روشن‌کردن"), "sai")])
+    if any(isinstance(p, Rubika) for p in PLATFORMS):
+        if RUBIKA_PROXY_MODE == "off":
+            lines.append("<b>پروکسی روبیکا:</b> 🔒 خاموش از طرف تنظیمات سرور (اتصال مستقیم)")
+        elif rb_proxy_on():
+            cur = RB_POOL._current
+            lines.append("<b>پروکسی روبیکا:</b> ✅ روشن (خودکار؛ ایران ← ارمنستان ← همسایه‌ها) — "
+                         + (f"پروکسی فعلی: <code>{cur}</code>" if cur else "در حال پیدا کردن پروکسی سالم…"))
+            rows.append([B("🌐 پروکسی روبیکا: خاموش‌کردن (اتصال مستقیم)", "spx")])
+        else:
+            lines.append("<b>پروکسی روبیکا:</b> ⏸ خاموش — اتصال مستقیم (فقط وقتی جواب می‌دهد که ربات روی سرور ایران باشد)")
+            rows.append([B("🌐 پروکسی روبیکا: روشن‌کردن", "spx")])
     rows.append([B("🔢 تعداد و ساعت پست روزانه", "stm"), B("⏲ فاصله‌ی بین پست‌ها", "stg")])
     rows.append(HOME)
     show(plat, chat, mid, "\n".join(lines), rows)
@@ -1909,6 +1942,13 @@ def route_button(plat, uid, chat, mid, data):
         new = "0" if cfg("cfg_ai_best", "0") == "1" else "1"
         cfg_set("cfg_ai_best", new)
         alog(uid, "انتخاب خودکار بهترین متن", "روشن" if new == "1" else "خاموش")
+        screen_settings(plat, chat, mid)
+    elif c == "spx":
+        new = "0" if rb_proxy_on() else "1"
+        cfg_set("cfg_rb_proxy", new)
+        alog(uid, "پروکسی روبیکا", "روشن" if new == "1" else "خاموش (اتصال مستقیم)")
+        if new == "1":
+            threading.Thread(target=RB_POOL.maintain_once, daemon=True).start()      # فوراً چند پروکسی سالم آماده کن
         screen_settings(plat, chat, mid)
     elif c == "stm":
         screen_times(plat, chat, mid)
@@ -2486,7 +2526,7 @@ def rubika_id():
     """صفحه‌ی موقت برای پیدا کردن chat_id روبیکا. فقط با SETUP_KEY کار می‌کند؛ بعد از استفاده SETUP_KEY را حذف کنید."""
     from flask import request, Response
     key = env("SETUP_KEY")
-    if not key or not hmac.compare_digest(request.args.get("key", ""), key):
+    if not key or not hmac.compare_digest(request.args.get("key", "").encode(), key.encode()):
         return "forbidden", 403
     tok = env("RUBIKA_TOKEN")
     if not tok:
@@ -2517,7 +2557,7 @@ def net_check():
     ?pool=1 → جست‌وجوی پروکسی خودکار و گزارش آن | ?proxy=http://ip:port → تست سریع یک پروکسی مشخص"""
     from flask import request, Response
     key = env("SETUP_KEY")
-    if not key or not hmac.compare_digest(request.args.get("key", ""), key):
+    if not key or not hmac.compare_digest(request.args.get("key", "").encode(), key.encode()):
         return "forbidden", 403
     txt = lambda s: Response(s, mimetype="text/plain; charset=utf-8")
 
@@ -2537,7 +2577,9 @@ def net_check():
         px = RB_POOL.get()
         st = RB_POOL.status()
         ls = st["last_search"] or {}
-        out = [f"پروکسی انتخاب‌شده: {px or '❌ هیچ'} ({ls.get('iso') or '-'}) در {time.time() - t0:.0f} ثانیه",
+        good = ", ".join(f"{g['url']}[{g['iso']}]" for g in st["good"]) or "هیچ"
+        out = [f"پروکسی انتخاب‌شده: {px or '❌ هیچ'} در {time.time() - t0:.0f} ثانیه",
+               f"سالم‌های آماده: {good}",
                f"تست‌شده: {ls.get('tested', 0)} از {ls.get('candidates', 0)} کاندید | کنار گذاشته‌شده: {st['bad']}",
                "کاندید به تفکیک کشور: " + (", ".join(f"{k}={v}" for k, v in st["candidates"].items()) or "هیچ"),
                "پشتیبانی SOCKS: " + ("بله" if st["socks_support"] else "خیر (PySocks نصب نیست)"),
@@ -2569,6 +2611,8 @@ def start_background():
     _started = True
     schema_check()
     threading.Thread(target=scheduler_loop, daemon=True).start()
+    if RUBIKA_PROXY_MODE != "off" and any(isinstance(pl, Rubika) for pl in PLATFORMS):
+        threading.Thread(target=RB_POOL.maintain_forever, args=(120, rb_proxy_on), daemon=True).start()     # همیشه چند پروکسی سالم آماده نگه دار
     tgp = tg_platform()
     if tgp:
         if not tgp.admins:
