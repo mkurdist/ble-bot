@@ -2675,13 +2675,24 @@ def start_background():
     threading.Thread(target=scheduler_loop, daemon=True).start()
     if RUBIKA_PROXY_MODE != "off" and any(isinstance(pl, Rubika) for pl in PLATFORMS):
         threading.Thread(target=RB_POOL.maintain_forever, args=(120, rb_proxy_on), daemon=True).start()     # همیشه چند پروکسی سالم آماده نگه دار
+    # دریافت آپدیت‌های تلگرام
     tgp = tg_platform()
     if tgp:
         if not tgp.admins:
             log.warning("ADMIN_USER_IDS_TELEGRAM خالی است؛ هیچ‌کس نمی‌تواند پنل را استفاده کند.")
-        threading.Thread(target=_run_poll, args=(tgp,), daemon=True).start()
+        threading.Thread(target=_run_poll, args=(tgp,), daemon=True, name="telegram-poll").start()
     else:
-        log.warning("پنل مدیریتی فعال نیست: TELEGRAM_TOKEN تنظیم نشده است. ارسال زمان‌بندی‌شده همچنان کار می‌کند.")
+        log.warning("پنل مدیریتی تلگرام فعال نیست: TELEGRAM_TOKEN تنظیم نشده است.")
+
+    # دریافت آپدیت‌های روبیکا؛ قبلاً فقط poll تلگرام اجرا می‌شد و به همین دلیل
+    # دستورهای /shnas و پیام‌های خصوصی/کانال روبیکا اصلاً پردازش نمی‌شدند.
+    rubika_platforms = [pl for pl in ALL_PLATFORMS if isinstance(pl, Rubika)]
+    for rb in rubika_platforms:
+        log.info("شروع دریافت آپدیت‌های روبیکا (poll)؛ مقصد تنظیم‌شده: %s", rb.target or "تنظیم‌نشده")
+        threading.Thread(target=_run_poll, args=(rb,), daemon=True, name="rubika-poll").start()
+    if not rubika_platforms:
+        log.warning("دریافت آپدیت روبیکا فعال نشد: RUBIKA_TOKEN تنظیم نشده است.")
+
 
 start_background()
 
