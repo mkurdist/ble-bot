@@ -628,15 +628,8 @@ class Rubika(Platform):
                 payload["offset_id"] = offset
             d = self._call("getUpdates", payload)
             return d.get("data") or d
-        try:                                          # صف قدیمی را رد کن
-            for _ in range(20):
-                d = fetch()
-                if d.get("next_offset_id"):
-                    offset = d["next_offset_id"]
-                if not d.get("updates"):
-                    break
-        except Exception as e:
-            log.warning("rubika drain: %s", e)
+        # آپدیت‌ها را قبل از پردازش تخلیه نکن؛ این کار پیام‌های تازه مثل /shnas
+        # را بدون اجرای handler از صف حذف می‌کرد.
         while True:
             try:
                 d = fetch()
